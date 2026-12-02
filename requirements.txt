@@ -1,0 +1,9 @@
+
+# CertX 2.0 - Runtime dependencies
+
+fastapi==0.165.0
+uvicorn==0.55.0
+cryptography==50.0.2
+SQLAlchemy==2.1.9
+APScheduler==3.11.3
+prometheus-client==0.26.0
