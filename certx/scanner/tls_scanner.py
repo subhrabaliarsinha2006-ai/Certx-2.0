@@ -2,8 +2,12 @@
 import socket
 import ssl
 import ipaddress
+import hashlib
+import certifi
 
 from datetime import datetime, timezone
+from time import perf_counter
+
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import rsa, ec, dsa
 
@@ -95,6 +99,35 @@ def resolve_public_addresses(hostname, port):
     return validated_addresses
 
 
+def extract_subject_alternative_names(certificate):
+
+    dns_names = []
+    ip_addresses = []
+    extension_present = True
+
+    try:
+        san_extension = certificate.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        )
+
+        for name in san_extension.value:
+
+            if isinstance(name, x509.DNSName):
+                dns_names.append(name.value)
+
+            elif isinstance(name, x509.IPAddress):
+                ip_addresses.append(str(name.value))
+
+    except x509.ExtensionNotFound:
+        extension_present = False
+
+    return {
+        "extension_present": extension_present,
+        "dns_names": sorted(set(dns_names)),
+        "ip_addresses": sorted(set(ip_addresses))
+    }
+
+
 def scan_certificate(hostname, port=443, timeout=10):
 
     hostname = validate_hostname(hostname)
@@ -104,7 +137,9 @@ def scan_certificate(hostname, port=443, timeout=10):
 
     addresses = resolve_public_addresses(hostname, port)
 
-    context = ssl.create_default_context()
+    context = ssl.create_default_context(
+        cafile=certifi.where()
+    )
 
     connection = None
     tls = None
@@ -123,10 +158,16 @@ def scan_certificate(hostname, port=443, timeout=10):
 
         connection.connect(sockaddr)
 
+        handshake_start = perf_counter()
+
         tls = context.wrap_socket(
             connection,
             server_hostname=hostname
         )
+
+        handshake_latency_ms = (
+            perf_counter() - handshake_start
+        ) * 1000
 
         certificate_data = tls.getpeercert(binary_form=True)
 
@@ -140,6 +181,14 @@ def scan_certificate(hostname, port=443, timeout=10):
         expiry = certificate.not_valid_after_utc
 
         days_remaining = (expiry - now).days
+
+        fingerprint_sha256 = hashlib.sha256(
+            certificate_data
+        ).hexdigest()
+
+        subject_alternative_names = (
+            extract_subject_alternative_names(certificate)
+        )
 
         public_key = certificate.public_key()
 
@@ -172,6 +221,8 @@ def scan_certificate(hostname, port=443, timeout=10):
                 "subject": certificate.subject.rfc4514_string(),
                 "issuer": certificate.issuer.rfc4514_string(),
                 "serial_number": str(certificate.serial_number),
+                "fingerprint_sha256": fingerprint_sha256,
+                "subject_alternative_names": subject_alternative_names,
                 "issued_at": issued.isoformat(),
                 "expires_at": expiry.isoformat(),
                 "days_remaining": days_remaining,
@@ -180,6 +231,7 @@ def scan_certificate(hostname, port=443, timeout=10):
             "tls": {
                 "protocol": tls.version(),
                 "cipher": cipher_info[0] if cipher_info else None,
+                "handshake_latency_ms": round(handshake_latency_ms, 3),
                 "certificate_verified": True,
                 "hostname_verified": True
             },

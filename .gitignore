@@ -57,3 +57,6 @@ postgres_data/
 prometheus_data/
 grafana_data/
 rabbitmq_data/
+
+# Local database backups
+backups/

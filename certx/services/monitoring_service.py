@@ -11,6 +11,7 @@ from certx.models.alert import Alert
 
 from certx.scanner.tls_scanner import scan_certificate
 from certx.security.risk_assessor import assess_certificate
+from certx.security.anomaly_detector import detect_tls_anomalies
 
 from certx.metrics.prometheus_metrics import (
     TOTAL_SCANS,
@@ -20,6 +21,9 @@ from certx.metrics.prometheus_metrics import (
     TOTAL_ALERTS,
     SCAN_DURATION
 )
+
+
+HISTORICAL_SCAN_LIMIT = 10
 
 
 def generate_alerts(db: Session, hostname, port, scan_id, findings):
@@ -72,6 +76,42 @@ def generate_alerts(db: Session, hostname, port, scan_id, findings):
     return created_alerts
 
 
+def get_previous_successful_scans(
+    db: Session,
+    hostname: str,
+    port: int
+):
+    """
+    Retrieve recent successful scans for historical comparison.
+
+    Results are ordered newest first, as required by the
+    TLS anomaly detector.
+    """
+
+    previous_histories = (
+        db.query(ScanHistory)
+        .filter(
+            ScanHistory.hostname == hostname,
+            ScanHistory.port == port,
+            ScanHistory.scan_status == "SUCCESS"
+        )
+        .order_by(
+            ScanHistory.scanned_at.desc(),
+            ScanHistory.id.desc()
+        )
+        .limit(HISTORICAL_SCAN_LIMIT)
+        .all()
+    )
+
+    previous_scans = [
+        history.scan_result
+        for history in previous_histories
+        if isinstance(history.scan_result, dict)
+    ]
+
+    return previous_scans
+
+
 def monitor_domain(db: Session, domain: MonitoredDomain):
 
     hostname = domain.hostname
@@ -83,12 +123,35 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
 
     try:
 
+        # Step 1: Scan the endpoint.
         result = scan_certificate(hostname, port)
 
+        # Step 2: Retrieve historical successful scans
+        # before saving the current scan.
+        previous_scans = get_previous_successful_scans(
+            db,
+            hostname,
+            port
+        )
+
+        # Step 3: Perform static security assessment.
         assessment = assess_certificate(result)
 
+        # Step 4: Detect historical TLS anomalies.
+        anomaly_findings = detect_tls_anomalies(
+            result,
+            previous_scans
+        )
+
+        # Step 5: Preserve both assessment types.
+        result["anomaly_findings"] = anomaly_findings
         result["security_assessment"] = assessment
 
+        combined_findings = (
+            assessment.get("findings", []) or []
+        ) + anomaly_findings
+
+        # Step 6: Save scan history.
         history = ScanHistory(
             hostname=hostname,
             port=port,
@@ -101,12 +164,14 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
         db.add(history)
         db.flush()
 
+        # Step 7: Generate alerts from both static
+        # security findings and historical anomalies.
         alerts_created = generate_alerts(
             db,
             hostname,
             port,
             history.id,
-            assessment.get("findings", [])
+            combined_findings
         )
 
         domain.last_scanned_at = datetime.now(timezone.utc)
@@ -123,7 +188,8 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
             "security_score": assessment["security_score"],
             "risk_level": assessment["risk_level"],
             "scan_id": history.id,
-            "alerts_created": alerts_created
+            "alerts_created": alerts_created,
+            "anomalies_detected": len(anomaly_findings)
         }
 
     except Exception as error:

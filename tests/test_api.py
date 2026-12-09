@@ -72,16 +72,28 @@ def test_scan_history_endpoint():
     assert "history" in response.json()
 
 
-def test_scan_by_id_endpoint():
-    history_response = client.get("/scan/history")
+def test_scan_by_id_endpoint(monkeypatch):
+    # Mock the real TLS scanner.
+    monkeypatch.setattr(
+        scan,
+        "scan_certificate",
+        mock_scan_certificate
+    )
 
-    records = history_response.json()["history"]
+    # Create a scan in this test's own database.
+    scan_response = client.post(
+        "/scan/",
+        json={"hostname": "example.com"}
+    )
 
-    assert len(records) > 0
+    assert scan_response.status_code == 200
 
-    scan_id = records[0]["scan_id"]
+    scan_id = scan_response.json()["scan_id"]
 
-    response = client.get("/scan/history/" + str(scan_id))
+    # Retrieve the scan using its ID.
+    response = client.get(
+        "/scan/history/" + str(scan_id)
+    )
 
     assert response.status_code == 200
     assert response.json()["scan_id"] == scan_id
