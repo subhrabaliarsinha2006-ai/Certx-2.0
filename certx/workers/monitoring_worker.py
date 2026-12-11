@@ -1,3 +1,4 @@
+﻿
 import json
 import os
 import sys
@@ -6,10 +7,12 @@ import uuid
 import threading
 
 from datetime import datetime, timezone, timedelta
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
 import pika
+from prometheus_client import start_http_server
 from dotenv import load_dotenv
 from sqlalchemy import select, or_
 
@@ -61,14 +64,24 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
+# ---------------------------------------------------------
+# RABBITMQ CONNECTION
+# ---------------------------------------------------------
+
 def create_rabbitmq_connection():
+
     username = os.getenv("RABBITMQ_DEFAULT_USER")
     password = os.getenv("RABBITMQ_DEFAULT_PASS")
 
     if not username or not password:
-        raise RuntimeError("RabbitMQ credentials are missing from .env")
+        raise RuntimeError(
+            "RabbitMQ credentials are missing from .env"
+        )
 
-    credentials = pika.PlainCredentials(username, password)
+    credentials = pika.PlainCredentials(
+        username,
+        password,
+    )
 
     parameters = pika.ConnectionParameters(
         host="127.0.0.1",
@@ -81,6 +94,7 @@ def create_rabbitmq_connection():
     )
 
     connection = pika.BlockingConnection(parameters)
+
     channel = connection.channel()
 
     channel.queue_declare(
@@ -88,18 +102,110 @@ def create_rabbitmq_connection():
         durable=True,
     )
 
-    channel.basic_qos(prefetch_count=1)
+    channel.basic_qos(
+        prefetch_count=1
+    )
 
     return connection, channel
 
 
+# ---------------------------------------------------------
+# THREAD-SAFE RABBITMQ ACKNOWLEDGEMENT
+# ---------------------------------------------------------
+
+def acknowledge_message(channel, delivery_tag):
+
+    if channel.is_open:
+        channel.basic_ack(
+            delivery_tag=delivery_tag
+        )
+
+
+def reject_message(channel, delivery_tag):
+
+    if channel.is_open:
+        channel.basic_nack(
+            delivery_tag=delivery_tag,
+            requeue=True,
+        )
+
+
+def schedule_acknowledgement(
+    connection,
+    channel,
+    delivery_tag,
+):
+
+    if not connection.is_open:
+        print(
+            "RABBITMQ CONNECTION CLOSED. "
+            "MESSAGE WILL BE REDELIVERED IF UNACKNOWLEDGED.",
+            flush=True,
+        )
+        return
+
+    try:
+        connection.add_callback_threadsafe(
+            partial(
+                acknowledge_message,
+                channel,
+                delivery_tag,
+            )
+        )
+
+    except pika.exceptions.ConnectionWrongStateError:
+        print(
+            "COULD NOT SCHEDULE MESSAGE ACKNOWLEDGEMENT.",
+            flush=True,
+        )
+
+
+def schedule_rejection(
+    connection,
+    channel,
+    delivery_tag,
+):
+
+    if not connection.is_open:
+        return
+
+    try:
+        connection.add_callback_threadsafe(
+            partial(
+                reject_message,
+                channel,
+                delivery_tag,
+            )
+        )
+
+    except pika.exceptions.ConnectionWrongStateError:
+        print(
+            "COULD NOT SCHEDULE MESSAGE REJECTION.",
+            flush=True,
+        )
+
+
+# ---------------------------------------------------------
+# RETRY MANAGEMENT
+# ---------------------------------------------------------
+
 def calculate_retry_time(attempts):
-    delay_seconds = min(2 ** attempts, MAX_BACKOFF_SECONDS)
-    return utc_now() + timedelta(seconds=delay_seconds)
+
+    delay_seconds = min(
+        2 ** attempts,
+        MAX_BACKOFF_SECONDS,
+    )
+
+    return utc_now() + timedelta(
+        seconds=delay_seconds
+    )
 
 
 def create_retry_event(db, task, retry_time):
-    event_key = f"monitoring-task-{task.id}-retry-{task.attempts}"
+
+    event_key = (
+        f"monitoring-task-{task.id}-retry-{task.attempts}"
+    )
 
     existing_event = db.execute(
         select(OutboxEvent.id).where(
@@ -128,11 +234,18 @@ def create_retry_event(db, task, retry_time):
     db.add(event)
 
 
+# ---------------------------------------------------------
+# TASK CLAIMING
+# ---------------------------------------------------------
+
 def claim_task(task_id):
+
     db = SessionLocal()
 
     try:
+
         with db.begin():
+
             task = db.execute(
                 select(MonitoringTask)
                 .where(MonitoringTask.id == task_id)
@@ -165,11 +278,16 @@ def claim_task(task_id):
                 return "NOT_DUE", None
 
             if task.attempts >= task.max_attempts:
+
                 task.status = "FAILED"
                 task.completed_at = now
                 task.locked_by = None
                 task.locked_until = None
-                task.last_error = "Maximum execution attempts reached."
+
+                task.last_error = (
+                    "Maximum execution attempts reached."
+                )
+
                 task.updated_at = now
 
                 return "TERMINAL", None
@@ -177,6 +295,7 @@ def claim_task(task_id):
             task.status = "RUNNING"
             task.attempts += 1
             task.locked_by = WORKER_ID
+
             task.locked_until = now + timedelta(
                 seconds=TASK_LEASE_SECONDS
             )
@@ -200,11 +319,18 @@ def claim_task(task_id):
         db.close()
 
 
+# ---------------------------------------------------------
+# DATABASE TASK LEASE HEARTBEAT
+# ---------------------------------------------------------
+
 def renew_task_lease(task_id, worker_id):
+
     db = SessionLocal()
 
     try:
+
         with db.begin():
+
             task = db.execute(
                 select(MonitoringTask)
                 .where(MonitoringTask.id == task_id)
@@ -225,6 +351,7 @@ def renew_task_lease(task_id, worker_id):
             task.locked_until = now + timedelta(
                 seconds=TASK_LEASE_SECONDS
             )
+
             task.updated_at = now
 
         return True
@@ -233,20 +360,31 @@ def renew_task_lease(task_id, worker_id):
         db.close()
 
 
-def heartbeat_loop(task_id, worker_id, stop_event, lease_lost_event):
-    while not stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
+def heartbeat_loop(
+    task_id,
+    worker_id,
+    stop_event,
+    lease_lost_event,
+):
+
+    while not stop_event.wait(
+        HEARTBEAT_INTERVAL_SECONDS
+    ):
+
         try:
+
             renewed = renew_task_lease(
                 task_id,
                 worker_id,
             )
 
             if not renewed:
+
                 lease_lost_event.set()
 
                 print(
                     f"TASK {task_id}: "
-                    f"HEARTBEAT STOPPED - LEASE LOST",
+                    "HEARTBEAT STOPPED - LEASE LOST",
                     flush=True,
                 )
 
@@ -259,6 +397,7 @@ def heartbeat_loop(task_id, worker_id, stop_event, lease_lost_event):
             )
 
         except Exception as error:
+
             print(
                 f"TASK {task_id}: "
                 f"HEARTBEAT ERROR: {error}",
@@ -266,14 +405,28 @@ def heartbeat_loop(task_id, worker_id, stop_event, lease_lost_event):
             )
 
 
-def save_successful_scan(task_data, worker_id, result, assessment):
+# ---------------------------------------------------------
+# SUCCESSFUL SCAN STORAGE
+# ---------------------------------------------------------
+
+def save_successful_scan(
+    task_data,
+    worker_id,
+    result,
+    assessment,
+):
+
     db = SessionLocal()
 
     try:
+
         with db.begin():
+
             task = db.execute(
                 select(MonitoringTask)
-                .where(MonitoringTask.id == task_data["id"])
+                .where(
+                    MonitoringTask.id == task_data["id"]
+                )
                 .with_for_update()
             ).scalar_one_or_none()
 
@@ -314,6 +467,7 @@ def save_successful_scan(task_data, worker_id, result, assessment):
             )
 
             result["anomaly_findings"] = anomaly_findings
+
             result["security_assessment"] = assessment
 
             combined_findings = (
@@ -331,6 +485,7 @@ def save_successful_scan(task_data, worker_id, result, assessment):
             )
 
             db.add(history)
+
             db.flush()
 
             generate_alerts(
@@ -342,6 +497,7 @@ def save_successful_scan(task_data, worker_id, result, assessment):
             )
 
             if task.monitored_domain_id is not None:
+
                 domain = db.get(
                     MonitoredDomain,
                     task.monitored_domain_id,
@@ -361,7 +517,8 @@ def save_successful_scan(task_data, worker_id, result, assessment):
 
         print(
             f"WORKER {worker_id}: "
-            f"TASK {task_data['id']} SUCCEEDED"
+            f"TASK {task_data['id']} SUCCEEDED",
+            flush=True,
         )
 
         return True
@@ -370,11 +527,22 @@ def save_successful_scan(task_data, worker_id, result, assessment):
         db.close()
 
 
-def save_failed_scan(task_id, worker_id, error):
+# ---------------------------------------------------------
+# FAILED SCAN STORAGE
+# ---------------------------------------------------------
+
+def save_failed_scan(
+    task_id,
+    worker_id,
+    error,
+):
+
     db = SessionLocal()
 
     try:
+
         with db.begin():
+
             task = db.execute(
                 select(MonitoringTask)
                 .where(MonitoringTask.id == task_id)
@@ -393,20 +561,26 @@ def save_failed_scan(task_id, worker_id, error):
                 return False
 
             task.last_error = str(error)[:2000]
+
             task.locked_by = None
             task.locked_until = None
             task.updated_at = now
 
             if task.attempts >= task.max_attempts:
+
                 task.status = "FAILED"
                 task.completed_at = now
 
                 print(
-                    f"TASK {task.id}: MAXIMUM ATTEMPTS REACHED"
+                    f"TASK {task.id}: MAXIMUM ATTEMPTS REACHED",
+                    flush=True,
                 )
 
             else:
-                retry_time = calculate_retry_time(task.attempts)
+
+                retry_time = calculate_retry_time(
+                    task.attempts
+                )
 
                 task.status = "RETRY_WAIT"
                 task.available_at = retry_time
@@ -419,24 +593,37 @@ def save_failed_scan(task_id, worker_id, error):
 
                 print(
                     f"TASK {task.id}: RETRY SCHEDULED AT "
-                    f"{retry_time.isoformat()}"
+                    f"{retry_time.isoformat()}",
+                    flush=True,
                 )
 
         FAILED_SCANS.inc()
+
         return True
 
     finally:
         db.close()
 
 
+# ---------------------------------------------------------
+# TASK EXECUTION
+# ---------------------------------------------------------
+
 def execute_task(task_id):
+
     claim_status, task_data = claim_task(task_id)
 
     if claim_status != "CLAIMED":
-        print(f"TASK {task_id}: {claim_status}")
+
+        print(
+            f"TASK {task_id}: {claim_status}",
+            flush=True,
+        )
+
         return
 
     stop_event = threading.Event()
+
     lease_lost_event = threading.Event()
 
     heartbeat_thread = threading.Thread(
@@ -454,19 +641,26 @@ def execute_task(task_id):
     heartbeat_thread.start()
 
     start_time = perf_counter()
+
     TOTAL_SCANS.inc()
 
     try:
+
         test_pause_seconds = float(
-            os.getenv("CERTX_TEST_PAUSE_AFTER_CLAIM_SECONDS", "0")
+            os.getenv(
+                "CERTX_TEST_PAUSE_AFTER_CLAIM_SECONDS",
+                "0",
+            )
         )
 
         if test_pause_seconds > 0:
+
             print(
                 f"TASK {task_id}: CLAIMED BY {WORKER_ID}. "
                 f"TEST PAUSE: {test_pause_seconds} SECONDS.",
                 flush=True,
             )
+
             time.sleep(test_pause_seconds)
 
         result = scan_certificate(
@@ -477,10 +671,12 @@ def execute_task(task_id):
         assessment = assess_certificate(result)
 
         if lease_lost_event.is_set():
+
             print(
-                f"TASK {task_id}: "
-                f"WORKER LOST TASK LEASE"
+                f"TASK {task_id}: WORKER LOST TASK LEASE",
+                flush=True,
             )
+
             return
 
         saved = save_successful_scan(
@@ -491,10 +687,18 @@ def execute_task(task_id):
         )
 
         if not saved:
-            print(f"TASK {task_id}: WORKER LOST TASK LEASE")
+
+            print(
+                f"TASK {task_id}: WORKER LOST TASK LEASE",
+                flush=True,
+            )
 
     except Exception as error:
-        print(f"TASK {task_id}: SCAN ERROR: {error}")
+
+        print(
+            f"TASK {task_id}: SCAN ERROR: {error}",
+            flush=True,
+        )
 
         save_failed_scan(
             task_id,
@@ -503,6 +707,7 @@ def execute_task(task_id):
         )
 
     finally:
+
         stop_event.set()
 
         heartbeat_thread.join(
@@ -514,12 +719,20 @@ def execute_task(task_id):
         )
 
 
+# ---------------------------------------------------------
+# EXPIRED TASK RECOVERY
+# ---------------------------------------------------------
+
 def recover_expired_tasks():
+
     db = SessionLocal()
+
     recovered_count = 0
 
     try:
+
         with db.begin():
+
             now = utc_now()
 
             expired_tasks = db.execute(
@@ -537,28 +750,36 @@ def recover_expired_tasks():
             ).scalars().all()
 
             for task in expired_tasks:
+
                 task.locked_by = None
                 task.locked_until = None
                 task.updated_at = now
 
                 if task.attempts >= task.max_attempts:
+
                     task.status = "FAILED"
                     task.completed_at = now
 
                     task.last_error = (
                         task.last_error
-                        or "Worker lease expired; maximum attempts reached."
+                        or "Worker lease expired; "
+                        "maximum attempts reached."
                     )
 
                 else:
-                    retry_time = calculate_retry_time(task.attempts)
+
+                    retry_time = calculate_retry_time(
+                        task.attempts
+                    )
 
                     task.status = "RETRY_WAIT"
+
                     task.available_at = retry_time
 
                     task.last_error = (
                         task.last_error
-                        or "Worker lease expired; task recovered."
+                        or "Worker lease expired; "
+                        "task recovered."
                     )
 
                     create_retry_event(
@@ -570,8 +791,10 @@ def recover_expired_tasks():
                 recovered_count += 1
 
         if recovered_count:
+
             print(
-                f"RECOVERED EXPIRED TASKS: {recovered_count}"
+                f"RECOVERED EXPIRED TASKS: {recovered_count}",
+                flush=True,
             )
 
         return recovered_count
@@ -580,9 +803,63 @@ def recover_expired_tasks():
         db.close()
 
 
-def handle_message(channel, method, properties, body):
+# ---------------------------------------------------------
+# BACKGROUND MESSAGE PROCESSING
+# ---------------------------------------------------------
+
+def process_message_in_background(
+    connection,
+    channel,
+    delivery_tag,
+    task_id,
+):
+
     try:
-        message = json.loads(body.decode("utf-8"))
+
+        print(
+            f"TASK {task_id}: BACKGROUND PROCESSING STARTED",
+            flush=True,
+        )
+
+        execute_task(task_id)
+
+        schedule_acknowledgement(
+            connection,
+            channel,
+            delivery_tag,
+        )
+
+        print(
+            f"TASK {task_id}: ACKNOWLEDGEMENT SCHEDULED",
+            flush=True,
+        )
+
+    except Exception as error:
+
+        print(
+            f"TASK {task_id}: WORKER PROCESSING ERROR: {error}",
+            flush=True,
+        )
+
+        schedule_rejection(
+            connection,
+            channel,
+            delivery_tag,
+        )
+
+
+def handle_message(
+    connection,
+    channel,
+    method,
+    body,
+):
+
+    try:
+
+        message = json.loads(
+            body.decode("utf-8")
+        )
 
         task_id = message.get("task_id")
 
@@ -591,10 +868,17 @@ def handle_message(channel, method, properties, body):
             or isinstance(task_id, bool)
             or task_id <= 0
         ):
-            raise ValueError("Invalid task ID in message.")
+
+            raise ValueError(
+                "Invalid task ID in message."
+            )
 
     except Exception as error:
-        print(f"INVALID WORKER MESSAGE: {error}")
+
+        print(
+            f"INVALID WORKER MESSAGE: {error}",
+            flush=True,
+        )
 
         channel.basic_nack(
             delivery_tag=method.delivery_tag,
@@ -603,59 +887,127 @@ def handle_message(channel, method, properties, body):
 
         return
 
-    try:
-        execute_task(task_id)
+    processing_thread = threading.Thread(
+        target=process_message_in_background,
+        args=(
+            connection,
+            channel,
+            method.delivery_tag,
+            task_id,
+        ),
+        name=f"certx-task-{task_id}",
+        daemon=True,
+    )
 
-        channel.basic_ack(
-            delivery_tag=method.delivery_tag
-        )
+    processing_thread.start()
 
-    except Exception as error:
-        print(f"WORKER PROCESSING ERROR: {error}")
 
-        channel.basic_nack(
-            delivery_tag=method.delivery_tag,
-            requeue=True,
-        )
-
+# ---------------------------------------------------------
+# WORKER MAIN LOOP
+# ---------------------------------------------------------
 
 def start_worker():
+
+    start_http_server(
+        port=8001,
+        addr="0.0.0.0",
+    )
+
+    print(
+        "WORKER PROMETHEUS METRICS: "
+        "http://localhost:8001/metrics",
+        flush=True,
+    )
+
     connection, channel = create_rabbitmq_connection()
 
-    print("CERTX MONITORING WORKER STARTED")
-    print("WORKER ID:", WORKER_ID)
-    print("QUEUE:", QUEUE_NAME)
+    print(
+        "CERTX MONITORING WORKER STARTED",
+        flush=True,
+    )
+
+    print(
+        "WORKER ID:",
+        WORKER_ID,
+        flush=True,
+    )
+
+    print(
+        "QUEUE:",
+        QUEUE_NAME,
+        flush=True,
+    )
+
     print(
         "LEASE HEARTBEAT INTERVAL:",
         HEARTBEAT_INTERVAL_SECONDS,
         "SECONDS",
+        flush=True,
+    )
+
+    print(
+        "RABBITMQ HEARTBEAT:",
+        "60 SECONDS",
+        flush=True,
+    )
+
+    print(
+        "TASK EXECUTION MODE: BACKGROUND THREAD",
+        flush=True,
     )
 
     try:
+
         for method, properties, body in channel.consume(
             queue=QUEUE_NAME,
             auto_ack=False,
             inactivity_timeout=5,
         ):
+
             if method is not None:
+
                 handle_message(
+                    connection,
                     channel,
                     method,
-                    properties,
                     body,
                 )
 
             recover_expired_tasks()
 
     except KeyboardInterrupt:
-        print("\nWORKER STOPPING...")
+
+        print(
+            "\nWORKER STOPPING...",
+            flush=True,
+        )
+
+    except pika.exceptions.AMQPError as error:
+
+        print(
+            f"RABBITMQ CONNECTION ERROR: {error}",
+            flush=True,
+        )
+
+        raise
 
     finally:
+
         if connection.is_open:
+
+            try:
+                channel.cancel()
+            except pika.exceptions.AMQPError:
+                pass
+
             connection.close()
 
-        print("WORKER STOPPED")
+        print(
+            "WORKER STOPPED",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
+
     start_worker()
