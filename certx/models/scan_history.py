@@ -16,6 +16,25 @@ class ScanHistory(Base):
 
     port = Column(Integer, nullable=False, default=443)
 
+    connection_mode = Column(
+        String(20),
+        nullable=False,
+        default="TLS",
+        server_default="TLS",
+    )
+
+    starttls_protocol = Column(
+        String(20),
+        nullable=False,
+        default="NONE",
+        server_default="NONE",
+    )
+
+    ca_bundle_id = Column(
+        String(100),
+        nullable=True,
+    )
+
     security_score = Column(Integer, nullable=True)
 
     risk_level = Column(String(20), nullable=True)
@@ -27,5 +46,5 @@ class ScanHistory(Base):
     scanned_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
-        nullable=False
+        nullable=False,
     )

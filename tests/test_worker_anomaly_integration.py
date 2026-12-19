@@ -326,3 +326,116 @@ def test_tls_protocol_downgrade_creates_high_alert(
 
     finally:
         db.close()
+
+
+def test_starttls_configuration_flows_through_worker(
+    anomaly_worker_db,
+    monkeypatch,
+):
+    session_factory, now = anomaly_worker_db
+    worker_id = "starttls-integration-worker"
+
+    monkeypatch.setattr(
+        monitoring_worker,
+        "WORKER_ID",
+        worker_id,
+    )
+
+    # Create a STARTTLS task in the queue.
+    db = session_factory()
+
+    try:
+        task_result = enqueue_monitoring_task(
+            db=db,
+            hostname="www.python.org",
+            port=587,
+            monitored_domain_id=None,
+            max_attempts=3,
+            connection_mode="STARTTLS",
+            starttls_protocol="SMTP",
+            ca_bundle_id="INTERNAL",
+        )
+
+        task_id = task_result["task_id"]
+
+        task = db.get(MonitoringTask, task_id)
+        task.available_at = now - timedelta(seconds=5)
+
+        db.commit()
+
+        outbox_event = db.execute(
+            select(OutboxEvent).where(
+                OutboxEvent.monitoring_task_id == task_id
+            )
+        ).scalar_one()
+
+        assert outbox_event.payload["connection_mode"] == "STARTTLS"
+        assert outbox_event.payload["starttls_protocol"] == "SMTP"
+        assert outbox_event.payload["ca_bundle_id"] == "INTERNAL"
+
+    finally:
+        db.close()
+
+    # Mock the network scanner and assessment.
+    scanner_calls = []
+
+    def mock_scan_certificate(hostname, port, **kwargs):
+        scanner_calls.append({
+            "hostname": hostname,
+            "port": port,
+            **kwargs,
+        })
+        return make_scan()
+
+    monkeypatch.setattr(
+        monitoring_worker,
+        "scan_certificate",
+        mock_scan_certificate,
+    )
+
+    monkeypatch.setattr(
+        monitoring_worker,
+        "assess_certificate",
+        lambda result: make_assessment(),
+    )
+
+    # Prevent a real heartbeat thread from running.
+    monkeypatch.setattr(
+        monitoring_worker,
+        "heartbeat_loop",
+        lambda *args, **kwargs: None,
+    )
+
+    # Execute the actual worker task lifecycle.
+    monitoring_worker.execute_task(task_id)
+
+    # Verify scanner configuration.
+    assert scanner_calls == [{
+        "hostname": "www.python.org",
+        "port": 587,
+        "connection_mode": "STARTTLS",
+        "starttls_protocol": "SMTP",
+        "ca_bundle_id": "INTERNAL",
+    }]
+
+    db = session_factory()
+
+    try:
+        task = db.get(MonitoringTask, task_id)
+
+        assert task.status == "SUCCEEDED"
+
+        history = db.execute(
+            select(ScanHistory).where(
+                ScanHistory.hostname == "www.python.org",
+                ScanHistory.port == 587,
+            )
+        ).scalar_one()
+
+        assert history.connection_mode == "STARTTLS"
+        assert history.starttls_protocol == "SMTP"
+        assert history.ca_bundle_id == "INTERNAL"
+        assert history.scan_status == "SUCCESS"
+
+    finally:
+        db.close()

@@ -59,6 +59,9 @@ def list_alerts(
                 "alert_id": alert.id,
                 "hostname": alert.hostname,
                 "port": alert.port,
+                "connection_mode": alert.connection_mode,
+                "starttls_protocol": alert.starttls_protocol,
+                "ca_bundle_id": alert.ca_bundle_id,
                 "severity": alert.severity,
                 "issue": alert.issue,
                 "recommendation": alert.recommendation,
@@ -110,6 +113,11 @@ def acknowledge_alert(
         return {
             "message": "Alert is already acknowledged.",
             "alert_id": alert.id,
+            "hostname": alert.hostname,
+            "port": alert.port,
+            "connection_mode": alert.connection_mode,
+            "starttls_protocol": alert.starttls_protocol,
+            "ca_bundle_id": alert.ca_bundle_id,
             "status": alert.status
         }
 
@@ -131,6 +139,10 @@ def acknowledge_alert(
         "message": "Alert acknowledged successfully.",
         "alert_id": alert.id,
         "hostname": alert.hostname,
+        "port": alert.port,
+        "connection_mode": alert.connection_mode,
+        "starttls_protocol": alert.starttls_protocol,
+        "ca_bundle_id": alert.ca_bundle_id,
         "status": alert.status,
         "acknowledged_at": (
             alert.acknowledged_at.isoformat()
@@ -161,6 +173,11 @@ def resolve_alert(
         return {
             "message": "Alert is already resolved.",
             "alert_id": alert.id,
+            "hostname": alert.hostname,
+            "port": alert.port,
+            "connection_mode": alert.connection_mode,
+            "starttls_protocol": alert.starttls_protocol,
+            "ca_bundle_id": alert.ca_bundle_id,
             "status": alert.status
         }
 
@@ -182,6 +199,10 @@ def resolve_alert(
         "message": "Alert resolved successfully.",
         "alert_id": alert.id,
         "hostname": alert.hostname,
+        "port": alert.port,
+        "connection_mode": alert.connection_mode,
+        "starttls_protocol": alert.starttls_protocol,
+        "ca_bundle_id": alert.ca_bundle_id,
         "status": alert.status,
         "resolved_at": (
             alert.resolved_at.isoformat()

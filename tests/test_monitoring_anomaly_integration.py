@@ -1,4 +1,4 @@
-
+﻿
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -103,7 +103,7 @@ def configure_mock_scanner(monkeypatch, current_scan):
     monkeypatch.setattr(
         monitoring_service,
         "scan_certificate",
-        lambda hostname, port: current_scan.copy()
+        lambda hostname, port, **kwargs: current_scan.copy()
     )
 
     monkeypatch.setattr(

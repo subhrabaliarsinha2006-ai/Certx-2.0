@@ -1,5 +1,4 @@
-﻿
-import json
+﻿import json
 import os
 import sys
 import time
@@ -15,6 +14,7 @@ import pika
 from prometheus_client import start_http_server
 from dotenv import load_dotenv
 from sqlalchemy import select, or_
+from sqlalchemy.exc import SQLAlchemyError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -37,6 +37,12 @@ from certx.metrics.prometheus_metrics import (
     SUCCESSFUL_SCANS,
     FAILED_SCANS,
     SCAN_DURATION,
+    TASKS_CLAIMED,
+    TASKS_COMPLETED,
+    TASKS_PERMANENTLY_FAILED,
+    TASKS_RETRIED,
+    TASKS_IN_PROGRESS,
+    TASK_EXECUTION_DURATION,
 )
 
 
@@ -136,15 +142,10 @@ def schedule_acknowledgement(
     delivery_tag,
 ):
 
-    if not connection.is_open:
-        print(
-            "RABBITMQ CONNECTION CLOSED. "
-            "MESSAGE WILL BE REDELIVERED IF UNACKNOWLEDGED.",
-            flush=True,
-        )
-        return
-
     try:
+        # Pika documents add_callback_threadsafe() as the
+        # thread-safe way to request work on the connection thread.
+        # Do not inspect connection.is_open from this background thread.
         connection.add_callback_threadsafe(
             partial(
                 acknowledge_message,
@@ -155,7 +156,8 @@ def schedule_acknowledgement(
 
     except pika.exceptions.ConnectionWrongStateError:
         print(
-            "COULD NOT SCHEDULE MESSAGE ACKNOWLEDGEMENT.",
+            "COULD NOT SCHEDULE ACKNOWLEDGEMENT: "
+            "RABBITMQ CONNECTION IS CLOSED.",
             flush=True,
         )
 
@@ -165,9 +167,6 @@ def schedule_rejection(
     channel,
     delivery_tag,
 ):
-
-    if not connection.is_open:
-        return
 
     try:
         connection.add_callback_threadsafe(
@@ -180,7 +179,8 @@ def schedule_rejection(
 
     except pika.exceptions.ConnectionWrongStateError:
         print(
-            "COULD NOT SCHEDULE MESSAGE REJECTION.",
+            "COULD NOT SCHEDULE REJECTION: "
+            "RABBITMQ CONNECTION IS CLOSED.",
             flush=True,
         )
 
@@ -224,6 +224,9 @@ def create_retry_event(db, task, retry_time):
             "task_id": task.id,
             "hostname": task.hostname,
             "port": task.port,
+            "connection_mode": task.connection_mode,
+            "starttls_protocol": task.starttls_protocol,
+            "ca_bundle_id": task.ca_bundle_id,
         },
         status="PENDING",
         attempts=0,
@@ -233,7 +236,6 @@ def create_retry_event(db, task, retry_time):
 
     db.add(event)
 
-
 # ---------------------------------------------------------
 # TASK CLAIMING
 # ---------------------------------------------------------
@@ -241,6 +243,7 @@ def create_retry_event(db, task, retry_time):
 def claim_task(task_id):
 
     db = SessionLocal()
+    permanently_failed = False
 
     try:
 
@@ -289,31 +292,38 @@ def claim_task(task_id):
                 )
 
                 task.updated_at = now
+                permanently_failed = True
 
-                return "TERMINAL", None
+            else:
+                task.status = "RUNNING"
+                task.attempts += 1
+                task.locked_by = WORKER_ID
 
-            task.status = "RUNNING"
-            task.attempts += 1
-            task.locked_by = WORKER_ID
+                task.locked_until = now + timedelta(
+                    seconds=TASK_LEASE_SECONDS
+                )
 
-            task.locked_until = now + timedelta(
-                seconds=TASK_LEASE_SECONDS
-            )
+                if task.started_at is None:
+                    task.started_at = now
 
-            if task.started_at is None:
-                task.started_at = now
+                task.updated_at = now
 
-            task.updated_at = now
+                task_data = {
+                    "id": task.id,
+                    "hostname": task.hostname,
+                    "port": task.port,
+                    "connection_mode": task.connection_mode,
+                    "starttls_protocol": task.starttls_protocol,
+                    "ca_bundle_id": task.ca_bundle_id,
+                    "monitored_domain_id": task.monitored_domain_id,
+                    "attempts": task.attempts,
+                }
 
-            task_data = {
-                "id": task.id,
-                "hostname": task.hostname,
-                "port": task.port,
-                "monitored_domain_id": task.monitored_domain_id,
-                "attempts": task.attempts,
-            }
+        if permanently_failed:
+            TASKS_PERMANENTLY_FAILED.inc()
+            return "TERMINAL", None
 
-            return "CLAIMED", task_data
+        return "CLAIMED", task_data
 
     finally:
         db.close()
@@ -398,11 +408,15 @@ def heartbeat_loop(
 
         except Exception as error:
 
+            lease_lost_event.set()
+
             print(
                 f"TASK {task_id}: "
-                f"HEARTBEAT ERROR: {error}",
+                f"HEARTBEAT ERROR - LEASE MARKED LOST: {error}",
                 flush=True,
             )
+
+            return
 
 
 # ---------------------------------------------------------
@@ -446,6 +460,9 @@ def save_successful_scan(
                 .where(
                     ScanHistory.hostname == task.hostname,
                     ScanHistory.port == task.port,
+                    ScanHistory.connection_mode == task.connection_mode,
+                    ScanHistory.starttls_protocol == task.starttls_protocol,
+                    ScanHistory.ca_bundle_id == task.ca_bundle_id,
                     ScanHistory.scan_status == "SUCCESS",
                 )
                 .order_by(
@@ -478,6 +495,9 @@ def save_successful_scan(
             history = ScanHistory(
                 hostname=task.hostname,
                 port=task.port,
+                connection_mode=task.connection_mode,
+                starttls_protocol=task.starttls_protocol,
+                ca_bundle_id=task.ca_bundle_id,
                 security_score=assessment["security_score"],
                 risk_level=assessment["risk_level"],
                 scan_status=result["scan_status"],
@@ -494,6 +514,9 @@ def save_successful_scan(
                 task.port,
                 history.id,
                 combined_findings,
+                task.connection_mode,
+                task.starttls_protocol,
+                task.ca_bundle_id,
             )
 
             if task.monitored_domain_id is not None:
@@ -514,6 +537,7 @@ def save_successful_scan(
             task.updated_at = now
 
         SUCCESSFUL_SCANS.inc()
+        TASKS_COMPLETED.inc()
 
         print(
             f"WORKER {worker_id}: "
@@ -538,6 +562,7 @@ def save_failed_scan(
 ):
 
     db = SessionLocal()
+    task_outcome = None
 
     try:
 
@@ -570,6 +595,7 @@ def save_failed_scan(
 
                 task.status = "FAILED"
                 task.completed_at = now
+                task_outcome = "FAILED"
 
                 print(
                     f"TASK {task.id}: MAXIMUM ATTEMPTS REACHED",
@@ -584,6 +610,7 @@ def save_failed_scan(
 
                 task.status = "RETRY_WAIT"
                 task.available_at = retry_time
+                task_outcome = "RETRY_WAIT"
 
                 create_retry_event(
                     db,
@@ -598,6 +625,11 @@ def save_failed_scan(
                 )
 
         FAILED_SCANS.inc()
+
+        if task_outcome == "FAILED":
+            TASKS_PERMANENTLY_FAILED.inc()
+        elif task_outcome == "RETRY_WAIT":
+            TASKS_RETRIED.inc()
 
         return True
 
@@ -621,6 +653,9 @@ def execute_task(task_id):
         )
 
         return
+
+    TASKS_CLAIMED.inc()
+    TASKS_IN_PROGRESS.inc()
 
     stop_event = threading.Event()
 
@@ -666,6 +701,9 @@ def execute_task(task_id):
         result = scan_certificate(
             task_data["hostname"],
             task_data["port"],
+            connection_mode=task_data["connection_mode"],
+            starttls_protocol=task_data["starttls_protocol"],
+            ca_bundle_id=task_data["ca_bundle_id"],
         )
 
         assessment = assess_certificate(result)
@@ -700,11 +738,21 @@ def execute_task(task_id):
             flush=True,
         )
 
-        save_failed_scan(
-            task_id,
-            WORKER_ID,
-            error,
-        )
+        if lease_lost_event.is_set():
+
+            print(
+                f"TASK {task_id}: "
+                "WORKER LOST TASK LEASE; FAILED RESULT NOT SAVED",
+                flush=True,
+            )
+
+        else:
+
+            save_failed_scan(
+                task_id,
+                WORKER_ID,
+                error,
+            )
 
     finally:
 
@@ -714,9 +762,12 @@ def execute_task(task_id):
             timeout=HEARTBEAT_INTERVAL_SECONDS + 2
         )
 
-        SCAN_DURATION.observe(
-            perf_counter() - start_time
-        )
+        execution_duration = perf_counter() - start_time
+
+        SCAN_DURATION.observe(execution_duration)
+        TASK_EXECUTION_DURATION.observe(execution_duration)
+
+        TASKS_IN_PROGRESS.dec()
 
 
 # ---------------------------------------------------------
@@ -728,6 +779,8 @@ def recover_expired_tasks():
     db = SessionLocal()
 
     recovered_count = 0
+    retry_count = 0
+    permanent_failure_count = 0
 
     try:
 
@@ -759,6 +812,7 @@ def recover_expired_tasks():
 
                     task.status = "FAILED"
                     task.completed_at = now
+                    permanent_failure_count += 1
 
                     task.last_error = (
                         task.last_error
@@ -773,6 +827,7 @@ def recover_expired_tasks():
                     )
 
                     task.status = "RETRY_WAIT"
+                    retry_count += 1
 
                     task.available_at = retry_time
 
@@ -789,6 +844,12 @@ def recover_expired_tasks():
                     )
 
                 recovered_count += 1
+
+        if retry_count:
+            TASKS_RETRIED.inc(retry_count)
+
+        if permanent_failure_count:
+            TASKS_PERMANENTLY_FAILED.inc(permanent_failure_count)
 
         if recovered_count:
 
@@ -919,8 +980,6 @@ def start_worker():
         flush=True,
     )
 
-    connection, channel = create_rabbitmq_connection()
-
     print(
         "CERTX MONITORING WORKER STARTED",
         flush=True,
@@ -956,56 +1015,166 @@ def start_worker():
         flush=True,
     )
 
-    try:
+    reconnect_delay = 2
+    max_reconnect_delay = 60
+    stable_connection_seconds = 60
 
-        for method, properties, body in channel.consume(
-            queue=QUEUE_NAME,
-            auto_ack=False,
-            inactivity_timeout=5,
+    while True:
+
+        connection = None
+        channel = None
+        should_reconnect = False
+        connected_at = None
+
+        try:
+
+            print(
+                "CONNECTING TO RABBITMQ...",
+                flush=True,
+            )
+
+            connection, channel = create_rabbitmq_connection()
+
+            connected_at = time.monotonic()
+
+            print(
+                "RABBITMQ CONNECTION ESTABLISHED",
+                flush=True,
+            )
+
+            for method, properties, body in channel.consume(
+                queue=QUEUE_NAME,
+                auto_ack=False,
+                inactivity_timeout=5,
+            ):
+
+                if method is not None:
+
+                    handle_message(
+                        connection,
+                        channel,
+                        method,
+                        body,
+                    )
+
+                try:
+
+                    recover_expired_tasks()
+
+                except SQLAlchemyError as error:
+
+                    print(
+                        "DATABASE ERROR DURING TASK RECOVERY: "
+                        f"{error}",
+                        flush=True,
+                    )
+
+            print(
+                "RABBITMQ CONSUMER LOOP ENDED.",
+                flush=True,
+            )
+
+            should_reconnect = True
+
+        except KeyboardInterrupt:
+
+            print(
+                "\nWORKER STOPPING...",
+                flush=True,
+            )
+
+            break
+
+        except (
+            pika.exceptions.ProbableAuthenticationError,
+            pika.exceptions.ProbableAccessDeniedError,
+            pika.exceptions.IncompatibleProtocolError,
+        ) as error:
+
+            print(
+                "FATAL RABBITMQ CONFIGURATION ERROR: "
+                f"{error}",
+                flush=True,
+            )
+
+            raise
+
+        except (pika.exceptions.AMQPError, OSError) as error:
+
+            print(
+                f"RABBITMQ CONNECTION ERROR: {error}",
+                flush=True,
+            )
+
+            should_reconnect = True
+
+        finally:
+
+            if channel is not None:
+
+                try:
+                    if channel.is_open:
+                        channel.cancel()
+
+                except Exception as error:
+                    print(
+                        "RABBITMQ CHANNEL CLEANUP ERROR: "
+                        f"{error}",
+                        flush=True,
+                    )
+
+            if connection is not None:
+
+                try:
+                    if connection.is_open:
+                        connection.close()
+
+                except Exception as error:
+                    print(
+                        "RABBITMQ CONNECTION CLEANUP ERROR: "
+                        f"{error}",
+                        flush=True,
+                    )
+
+        if not should_reconnect:
+            break
+
+        if (
+            connected_at is not None
+            and time.monotonic() - connected_at
+            >= stable_connection_seconds
         ):
 
-            if method is not None:
-
-                handle_message(
-                    connection,
-                    channel,
-                    method,
-                    body,
-                )
-
-            recover_expired_tasks()
-
-    except KeyboardInterrupt:
+            reconnect_delay = 2
 
         print(
-            "\nWORKER STOPPING...",
+            "RABBITMQ RECONNECTING IN "
+            f"{reconnect_delay} SECONDS...",
             flush=True,
         )
 
-    except pika.exceptions.AMQPError as error:
+        try:
+            time.sleep(reconnect_delay)
 
-        print(
-            f"RABBITMQ CONNECTION ERROR: {error}",
-            flush=True,
+        except KeyboardInterrupt:
+
+            print(
+                "\nWORKER STOPPING...",
+                flush=True,
+            )
+
+            break
+
+        reconnect_delay = min(
+            reconnect_delay * 2,
+            max_reconnect_delay,
         )
 
-        raise
 
-    finally:
-
-        if connection.is_open:
-
-            try:
-                channel.cancel()
-            except pika.exceptions.AMQPError:
-                pass
-
-            connection.close()
-
-        print(
-            "WORKER STOPPED",
-            flush=True,
-        )
+    print(
+        "WORKER STOPPED",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

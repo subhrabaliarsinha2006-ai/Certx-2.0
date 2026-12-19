@@ -1,5 +1,4 @@
-
-from datetime import datetime, timezone
+﻿from datetime import datetime, timezone
 
 from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
 
@@ -26,6 +25,25 @@ class Alert(Base):
         Integer,
         nullable=False,
         default=443
+    )
+
+    connection_mode = Column(
+        String(20),
+        nullable=False,
+        default="TLS",
+        server_default="TLS"
+    )
+
+    starttls_protocol = Column(
+        String(20),
+        nullable=False,
+        default="NONE",
+        server_default="NONE"
+    )
+
+    ca_bundle_id = Column(
+        String(100),
+        nullable=True
     )
 
     severity = Column(

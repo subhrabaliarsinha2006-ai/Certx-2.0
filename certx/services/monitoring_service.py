@@ -1,5 +1,4 @@
-
-from datetime import datetime, timezone, timedelta
+﻿from datetime import datetime, timezone, timedelta
 from time import perf_counter
 
 from sqlalchemy.orm import Session
@@ -26,8 +25,16 @@ from certx.metrics.prometheus_metrics import (
 HISTORICAL_SCAN_LIMIT = 10
 
 
-def generate_alerts(db: Session, hostname, port, scan_id, findings):
-
+def generate_alerts(
+    db: Session,
+    hostname,
+    port,
+    scan_id,
+    findings,
+    connection_mode="TLS",
+    starttls_protocol="NONE",
+    ca_bundle_id=None
+):
     created_alerts = 0
 
     for finding in findings:
@@ -42,6 +49,9 @@ def generate_alerts(db: Session, hostname, port, scan_id, findings):
             .filter(
                 Alert.hostname == hostname,
                 Alert.port == port,
+                Alert.connection_mode == connection_mode,
+                Alert.starttls_protocol == starttls_protocol,
+                Alert.ca_bundle_id == ca_bundle_id,
                 Alert.issue == issue,
                 Alert.status.in_(["ACTIVE", "ACKNOWLEDGED"])
             )
@@ -59,6 +69,9 @@ def generate_alerts(db: Session, hostname, port, scan_id, findings):
         alert = Alert(
             hostname=hostname,
             port=port,
+            connection_mode=connection_mode,
+            starttls_protocol=starttls_protocol,
+            ca_bundle_id=ca_bundle_id,
             severity=finding["severity"],
             issue=issue,
             recommendation=finding["recommendation"],
@@ -79,13 +92,14 @@ def generate_alerts(db: Session, hostname, port, scan_id, findings):
 def get_previous_successful_scans(
     db: Session,
     hostname: str,
-    port: int
+    port: int,
+    connection_mode="TLS",
+    starttls_protocol="NONE",
+    ca_bundle_id=None
 ):
     """
-    Retrieve recent successful scans for historical comparison.
-
-    Results are ordered newest first, as required by the
-    TLS anomaly detector.
+    Retrieve recent successful scans for the same endpoint
+    and TLS connection configuration.
     """
 
     previous_histories = (
@@ -93,6 +107,9 @@ def get_previous_successful_scans(
         .filter(
             ScanHistory.hostname == hostname,
             ScanHistory.port == port,
+            ScanHistory.connection_mode == connection_mode,
+            ScanHistory.starttls_protocol == starttls_protocol,
+            ScanHistory.ca_bundle_id == ca_bundle_id,
             ScanHistory.scan_status == "SUCCESS"
         )
         .order_by(
@@ -117,21 +134,33 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
     hostname = domain.hostname
     port = domain.port
 
+    connection_mode = getattr(domain, "connection_mode", "TLS") or "TLS"
+    starttls_protocol = getattr(domain, "starttls_protocol", "NONE") or "NONE"
+    ca_bundle_id = getattr(domain, "ca_bundle_id", None)
+
     TOTAL_SCANS.inc()
 
     start_time = perf_counter()
 
     try:
 
-        # Step 1: Scan the endpoint.
-        result = scan_certificate(hostname, port)
+        # Step 1: Scan using the configured TLS connection settings.
+        result = scan_certificate(
+            hostname,
+            port,
+            connection_mode=connection_mode,
+            starttls_protocol=starttls_protocol,
+            ca_bundle_id=ca_bundle_id
+        )
 
-        # Step 2: Retrieve historical successful scans
-        # before saving the current scan.
+        # Step 2: Retrieve history for the same configuration.
         previous_scans = get_previous_successful_scans(
             db,
             hostname,
-            port
+            port,
+            connection_mode,
+            starttls_protocol,
+            ca_bundle_id
         )
 
         # Step 3: Perform static security assessment.
@@ -151,10 +180,13 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
             assessment.get("findings", []) or []
         ) + anomaly_findings
 
-        # Step 6: Save scan history.
+        # Step 6: Save scan history with connection settings.
         history = ScanHistory(
             hostname=hostname,
             port=port,
+            connection_mode=connection_mode,
+            starttls_protocol=starttls_protocol,
+            ca_bundle_id=ca_bundle_id,
             security_score=assessment["security_score"],
             risk_level=assessment["risk_level"],
             scan_status=result["scan_status"],
@@ -164,14 +196,16 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
         db.add(history)
         db.flush()
 
-        # Step 7: Generate alerts from both static
-        # security findings and historical anomalies.
+        # Step 7: Generate configuration-specific alerts.
         alerts_created = generate_alerts(
             db,
             hostname,
             port,
             history.id,
-            combined_findings
+            combined_findings,
+            connection_mode,
+            starttls_protocol,
+            ca_bundle_id
         )
 
         domain.last_scanned_at = datetime.now(timezone.utc)
@@ -184,6 +218,9 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
         return {
             "hostname": hostname,
             "port": port,
+            "connection_mode": connection_mode,
+            "starttls_protocol": starttls_protocol,
+            "ca_bundle_id": ca_bundle_id,
             "status": "SUCCESS",
             "security_score": assessment["security_score"],
             "risk_level": assessment["risk_level"],
@@ -207,6 +244,9 @@ def monitor_domain(db: Session, domain: MonitoredDomain):
         return {
             "hostname": hostname,
             "port": port,
+            "connection_mode": connection_mode,
+            "starttls_protocol": starttls_protocol,
+            "ca_bundle_id": ca_bundle_id,
             "status": "FAILED",
             "error": str(error)
         }

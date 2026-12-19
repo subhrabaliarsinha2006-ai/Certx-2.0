@@ -8,7 +8,7 @@ from certx.api.routes import scan
 client = TestClient(app)
 
 
-def mock_scan_certificate(hostname, port=443):
+def mock_scan_certificate(hostname, port=443, **kwargs):
     return {
         "hostname": hostname,
         "port": port,

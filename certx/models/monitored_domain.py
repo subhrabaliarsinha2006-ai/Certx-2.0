@@ -7,7 +7,7 @@ from sqlalchemy import (
     String,
     Boolean,
     DateTime,
-    UniqueConstraint
+    UniqueConstraint,
 )
 
 from certx.database.database import Base
@@ -21,47 +21,68 @@ class MonitoredDomain(Base):
         UniqueConstraint(
             "hostname",
             "port",
-            name="unique_monitored_domain"
+            "connection_mode",
+            "starttls_protocol",
+            name="unique_monitored_domain",
         ),
     )
 
     id = Column(
         Integer,
         primary_key=True,
-        index=True
+        index=True,
     )
 
     hostname = Column(
         String(253),
         nullable=False,
-        index=True
+        index=True,
     )
 
     port = Column(
         Integer,
         nullable=False,
-        default=443
+        default=443,
+    )
+
+    connection_mode = Column(
+        String(20),
+        nullable=False,
+        default="TLS",
+        server_default="TLS",
+    )
+
+    starttls_protocol = Column(
+        String(20),
+        nullable=False,
+        default="NONE",
+        server_default="NONE",
+    )
+
+    ca_bundle_id = Column(
+        String(100),
+        nullable=True,
     )
 
     interval_minutes = Column(
         Integer,
         nullable=False,
-        default=60
+        default=60,
     )
 
     is_active = Column(
         Boolean,
         default=True,
-        nullable=False
+        nullable=False,
     )
 
     last_scanned_at = Column(
         DateTime(timezone=True),
-        nullable=True
+        nullable=True,
     )
 
     created_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
-        nullable=False
+        nullable=False,
     )
