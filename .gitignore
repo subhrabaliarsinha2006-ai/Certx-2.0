@@ -60,3 +60,10 @@ rabbitmq_data/
 
 # Local database backups
 backups/
+
+# Local recovery and editing backups
+*.bak
+
+# Downloaded Grafana browser inspection files
+/Prometheus - Data sources - Connections - Grafana.html
+/Prometheus - Data sources - Connections - Grafana_files/
